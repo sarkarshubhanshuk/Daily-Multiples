@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
+import { Check, X } from 'lucide-react'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -16,7 +17,10 @@ interface HistoryEntry {
 }
 
 type History = Record<string, HistoryEntry>   // key: "YYYY-MM-DD"
-type Screen = 'loading' | 'landing' | 'quiz' | 'results'
+
+// 'review'  = answers submitted, user is reviewing graded results before seeing summary
+// 'results' = final summary card + history table
+type Screen = 'loading' | 'landing' | 'quiz' | 'review' | 'results'
 
 // ─── LocalStorage keys ────────────────────────────────────────────────────────
 
@@ -26,27 +30,19 @@ const LS_HISTORY = 'dm_history'
 // ─── Period / date helpers ────────────────────────────────────────────────────
 
 /**
- * Returns the ISO date string (YYYY-MM-DD) for the currently active 12 PM IST
- * period.  Before noon IST the period started at noon on the *previous* day.
+ * Returns the ISO date string (YYYY-MM-DD) for the current IST calendar day.
+ * Resets at midnight IST (UTC+5:30) — i.e. simply the current date in India.
  */
 function getCurrentPeriodKey(): string {
-  const now = new Date()
-  // IST = UTC + 5 h 30 min
+  const now   = new Date()
   const istMs = now.getTime() + 5.5 * 60 * 60 * 1000
   const ist   = new Date(istMs)
-  const h  = ist.getUTCHours()
-  const y  = ist.getUTCFullYear()
-  const mo = ist.getUTCMonth()
-  const d  = ist.getUTCDate()
-  const base = h < 12
-    ? new Date(Date.UTC(y, mo, d - 1))   // before noon → yesterday's period
-    : new Date(Date.UTC(y, mo, d))
-  return base.toISOString().slice(0, 10)
+  return ist.toISOString().slice(0, 10)
 }
 
 /** Returns `count` period keys that precede `fromKey`, newest first. */
 function getPrevPeriodKeys(fromKey: string, count: number): string[] {
-  const base = new Date(fromKey + 'T12:00:00Z')
+  const base = new Date(fromKey + 'T00:00:00Z')
   return Array.from({ length: count }, (_, i) => {
     const d = new Date(base)
     d.setUTCDate(d.getUTCDate() - (i + 1))
@@ -85,10 +81,10 @@ function generateProblems(periodKey: string): [number, number][] {
 
 /** "00 hrs: 01 mins: 36 secs" */
 function fmtStopwatch(sec: number): string {
-  const h  = Math.floor(sec / 3600)
-  const m  = Math.floor((sec % 3600) / 60)
-  const s  = sec % 60
-  const p  = (n: number) => String(n).padStart(2, '0')
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  const p = (n: number) => String(n).padStart(2, '0')
   return `${p(h)} hrs: ${p(m)} mins: ${p(s)} secs`
 }
 
@@ -104,7 +100,6 @@ function fmtTimeDisplay(sec: number): string {
   return min > 60 ? '1 hr+' : `${min.toFixed(1)} minutes`
 }
 
-/** Tailwind color class for score 0-5. */
 function scoreColor(score: number): string {
   if (score >= 5) return 'text-green-500'
   if (score >= 3) return 'text-orange-500'
@@ -188,14 +183,13 @@ export default function App() {
   const [session,     setSession]     = useState<Session | null>(null)
   const [history,     setHistory]     = useState<History>({})
   const [answers,     setAnswers]     = useState<string[]>(['','','','',''])
-  const [elapsed,     setElapsed]     = useState(0)   // seconds on stopwatch
+  const [elapsed,     setElapsed]     = useState(0)        // live stopwatch seconds
   const [todayResult, setTodayResult] = useState<HistoryEntry | null>(null)
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  // Compute once per mount — won't change during this session
-  const periodKey   = useRef(getCurrentPeriodKey())
+  const periodKey   = useRef(getCurrentPeriodKey())   // stable for the lifetime of the page
 
-  // ── Bootstrap: read localStorage, decide which screen ─────────────────────
+  // ── Bootstrap ──────────────────────────────────────────────────────────────
   useEffect(() => {
     const pKey = periodKey.current
     const hist = loadHistory()
@@ -204,12 +198,12 @@ export default function App() {
     const sess = loadSession()
     if (sess && sess.periodKey === pKey) {
       if (sess.submitted) {
-        // Already completed today → go straight to results
+        // Quiz already completed for this period → lock to results screen
         const entry = hist[pKey]
         if (entry) setTodayResult(entry)
         setScreen('results')
       } else {
-        // In-progress quiz → resume timer from saved startTime
+        // In-progress quiz: resume timer from saved startTime
         setSession(sess)
         setAnswers(sess.answers)
         setElapsed(Math.floor((Date.now() - sess.startTime) / 1000))
@@ -220,7 +214,7 @@ export default function App() {
     }
   }, [])
 
-  // ── Stopwatch interval ─────────────────────────────────────────────────────
+  // ── Stopwatch: only runs on the quiz screen ────────────────────────────────
   useEffect(() => {
     if (screen === 'quiz') {
       intervalRef.current = setInterval(() => setElapsed(e => e + 1), 1000)
@@ -236,7 +230,7 @@ export default function App() {
   // ── Handlers ──────────────────────────────────────────────────────────────
 
   function handleStart() {
-    const pKey    = periodKey.current
+    const pKey     = periodKey.current
     const problems = generateProblems(pKey)
     const sess: Session = {
       periodKey: pKey,
@@ -253,7 +247,6 @@ export default function App() {
   }
 
   function handleAnswerChange(i: number, val: string) {
-    // Allow only up to 6 digit positive integers
     const cleaned = val.replace(/\D/g, '').slice(0, 6)
     const next    = [...answers]
     next[i]       = cleaned
@@ -265,6 +258,14 @@ export default function App() {
     }
   }
 
+  /**
+   * On submit:
+   * 1. Score the answers.
+   * 2. Write score + time to dm_history IMMEDIATELY (data integrity — user may
+   *    close the tab during the review screen).
+   * 3. Mark the session as submitted so a hard-refresh lands on results.
+   * 4. Transition to the review screen.
+   */
   function handleSubmit() {
     if (!session) return
     if (!answers.some(a => a !== '')) {
@@ -272,16 +273,15 @@ export default function App() {
       return
     }
 
-    // Score: compare each answer against the correct product
     const score = session.problems.reduce((acc, [n1, n2], i) => {
       const correct = n1 * n2
       const given   = answers[i] !== '' ? parseInt(answers[i], 10) : NaN
       return acc + (given === correct ? 1 : 0)
     }, 0)
 
-    // Time taken = whatever is currently displayed on the stopwatch
-    const timeTakenSeconds = elapsed
+    const timeTakenSeconds = elapsed   // matches last stopwatch display
 
+    // ── Persist immediately ────────────────────────────────────────────────
     const entry: HistoryEntry = { score, timeTakenSeconds }
     const updatedHist = { ...history, [session.periodKey]: entry }
     saveHistory(updatedHist)
@@ -292,15 +292,29 @@ export default function App() {
     setSession(submittedSess)
 
     setTodayResult(entry)
+    setScreen('review')
+  }
+
+  /** Advance from the review screen to the final results summary. */
+  function handleNext() {
     setScreen('results')
   }
 
-  // ── Derived ────────────────────────────────────────────────────────────────
+  // ── Derived values ─────────────────────────────────────────────────────────
 
   const pKey         = periodKey.current
   const histRows     = buildHistoryRows(history, pKey, screen === 'results')
-  const stopwatchRed = elapsed >= 300   // turn red after 5 minutes
+  const stopwatchRed = elapsed >= 300         // quiz stopwatch turns red after 5 min
   const hasAnyAnswer = answers.some(a => a !== '')
+
+  // Graded problem data used by the review screen
+  const gradedProblems = session
+    ? session.problems.map(([n1, n2], i) => {
+        const correct = n1 * n2
+        const given   = answers[i] !== '' ? parseInt(answers[i], 10) : NaN
+        return { n1, n2, userAnswer: answers[i], correctAnswer: correct, isCorrect: given === correct }
+      })
+    : []
 
   // ── Render ─────────────────────────────────────────────────────────────────
 
@@ -335,49 +349,127 @@ export default function App() {
 
   // ── Quiz ──────────────────────────────────────────────────────────────────
   if (screen === 'quiz' && session) return (
-    <div className="min-h-screen bg-gray-50 px-6 py-8">
-      <div className="max-w-md mx-auto">
+    <div className="min-h-screen bg-gray-50 px-6 py-8 flex flex-col">
+      <div className="max-w-md mx-auto w-full flex flex-col flex-1">
 
-        <header className="text-center mb-6">
+        <header className="text-center mb-2">
           <h1 className="text-3xl font-bold tracking-tight text-gray-900">Daily Multiples</h1>
         </header>
 
-        {/* Stopwatch */}
-        <div className="flex justify-center mb-8">
-          <span className={`text-lg font-mono font-semibold tabular-nums ${stopwatchRed ? 'text-red-500' : 'text-gray-900'}`}>
+        {/* Stopwatch — centered directly below header */}
+        <div className="text-center mb-8">
+          <p className={`text-lg font-mono font-semibold tabular-nums ${stopwatchRed ? 'text-red-500' : 'text-gray-900'}`}>
             {fmtStopwatch(elapsed)}
-          </span>
+          </p>
         </div>
 
         {/* Problems */}
-        <div className="space-y-6 mb-12">
+        <div className="flex-1 space-y-6 mb-8">
           {session.problems.map(([n1, n2], i) => (
-            <div key={i} className="flex items-center gap-4">
-              <p className="flex-1 text-2xl text-gray-900">{n1} × {n2}</p>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={answers[i]}
-                onChange={e => handleAnswerChange(i, e.target.value)}
-                maxLength={6}
-                className="w-32 px-4 py-3 text-xl text-gray-900 border-2 border-gray-300 rounded-lg focus:outline-none focus:border-green-500 bg-white"
-              />
+            <div key={i}>
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor={`problem-${i}`} className="text-lg text-gray-900">
+                  {n1} × {n2} =
+                </label>
+                <div className="flex flex-col items-center">
+                  {/* Input row — spacer div keeps width stable (no icon on quiz) */}
+                  <div className="relative flex items-center gap-2 mb-1">
+                    <input
+                      id={`problem-${i}`}
+                      type="text"
+                      inputMode="numeric"
+                      value={answers[i]}
+                      onChange={e => handleAnswerChange(i, e.target.value)}
+                      maxLength={6}
+                      className="w-32 px-3 py-2 border border-gray-300 rounded-md text-gray-900 text-lg bg-white focus:outline-none focus:border-green-500"
+                    />
+                    <div className="w-5 h-5" />
+                  </div>
+                  {/* Invisible placeholder keeps row height consistent with review screen */}
+                  <p className="text-sm text-transparent select-none">placeholder</p>
+                </div>
+              </div>
             </div>
           ))}
         </div>
 
         {/* Submit */}
-        <div className="flex justify-center">
+        <div className="text-center">
           <button
             onClick={handleSubmit}
             disabled={!hasAnyAnswer}
-            className={`px-16 py-4 rounded-lg text-xl font-semibold text-white transition-colors shadow-sm ${
+            className={`w-full max-w-xs py-3 px-6 rounded-lg text-lg font-semibold text-white transition-colors shadow-sm ${
               hasAnyAnswer
                 ? 'bg-green-500 hover:bg-green-600'
                 : 'bg-green-300 cursor-not-allowed'
             }`}
           >
             Submit
+          </button>
+        </div>
+
+      </div>
+    </div>
+  )
+
+  // ── Review ────────────────────────────────────────────────────────────────
+  if (screen === 'review' && session && todayResult) return (
+    <div className="min-h-screen bg-gray-50 px-6 py-8 flex flex-col">
+      <div className="max-w-md mx-auto w-full flex flex-col flex-1">
+
+        <header className="text-center mb-2">
+          <h1 className="text-3xl font-bold tracking-tight text-gray-900">Daily Multiples</h1>
+        </header>
+
+        {/* Frozen stopwatch — shows the time at submission, same color rules */}
+        <div className="text-center mb-8">
+          <p className={`text-lg font-mono font-semibold tabular-nums ${todayResult.timeTakenSeconds >= 300 ? 'text-red-500' : 'text-gray-900'}`}>
+            {fmtStopwatch(todayResult.timeTakenSeconds)}
+          </p>
+        </div>
+
+        {/* Graded problems */}
+        <div className="flex-1 space-y-6 mb-8">
+          {gradedProblems.map((p, i) => (
+            <div key={i}>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-lg text-gray-900">
+                  {p.n1} × {p.n2} =
+                </label>
+                <div className="flex flex-col items-center">
+                  <div className="relative flex items-center gap-2 mb-1">
+                    <input
+                      type="text"
+                      value={p.userAnswer}
+                      readOnly
+                      className={`w-32 px-3 py-2 rounded-md text-gray-900 text-lg ${
+                        p.isCorrect
+                          ? 'border-2 border-green-500 bg-green-50'
+                          : 'border-2 border-orange-600 bg-red-50'
+                      }`}
+                    />
+                    {p.isCorrect
+                      ? <Check className="w-5 h-5 text-green-500" />
+                      : <X    className="w-5 h-5 text-red-400" />
+                    }
+                  </div>
+                  {/* Shows correct answer for wrong entries; invisible spacer for correct ones */}
+                  <p className={`text-sm ${p.isCorrect ? 'text-transparent' : 'text-orange-600'}`}>
+                    {p.isCorrect ? 'placeholder' : `Correct: ${p.correctAnswer.toLocaleString()}`}
+                  </p>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Next → results */}
+        <div className="text-center">
+          <button
+            onClick={handleNext}
+            className="w-full max-w-xs bg-green-500 hover:bg-green-600 text-white py-3 px-6 rounded-lg text-lg font-semibold transition-colors shadow-sm"
+          >
+            Next
           </button>
         </div>
 
@@ -418,7 +510,7 @@ export default function App() {
 
         {/* Next quiz banner */}
         <div className="text-center">
-          <p className="text-teal-500 text-lg">Next quiz available tomorrow at 12pm</p>
+          <p className="text-teal-500 text-lg">Next quiz available tomorrow at 12am</p>
         </div>
 
       </div>
